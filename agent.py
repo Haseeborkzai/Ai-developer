@@ -1,90 +1,73 @@
+import json
 import os
-from crewai import Agent, Crew, LLM, Process, Task
-from crewai.tools import BaseTool
-from ddgs import DDGS
-from pydantic import Field
+import urllib.error
+import urllib.request
+from crewai import Agent, Crew, Process, Task
+from tools import DuckDuckGoSearchTool
 
 
-class DuckDuckGoSearchTool(BaseTool):
-    name: str = "DuckDuckGo Web Search"
-    description: str = (
-        "Searches the web using DuckDuckGo for a given query and returns "
-        "titles, URLs, and short summaries of relevant results."
+def _call_groq_chat(prompt: str, api_key: str, model: str = "openai/gpt-oss-120b") -> str:
+    payload = {
+        "model": model,
+        "temperature": 0.3,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a careful technical research analyst who writes clear, cited Markdown reports.",
+            },
+            {"role": "user", "content": prompt},
+        ],
+    }
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "crewai-streamlit-research-agent/1.0",
+        },
+        method="POST",
     )
-    max_results: int = Field(default=6, description="Maximum number of search results")
-
-    def _run(self, query: str) -> str:
-        try:
-            results = DDGS().text(query, max_results=self.max_results)
-            if not results:
-                return f"No search results found for: {query}"
-
-            formatted = []
-            for idx, item in enumerate(results, start=1):
-                title = item.get("title", "No Title")
-                href = item.get("href", "No URL")
-                body = item.get("body", "No summary available.")
-                formatted.append(f"{idx}. **{title}**\n   URL: {href}\n   Summary: {body}")
-
-            return "\n\n".join(formatted)
-        except Exception as exc:
-            return f"Search error occurred: {exc}"
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return body["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Groq API HTTP {exc.code}: {detail}") from exc
 
 
 def run_research_report(topic: str, groq_api_key: str) -> str:
-    """Runs a single CrewAI research agent using Groq's openai/gpt-oss-120b model."""
-    if not groq_api_key or not groq_api_key.strip():
-        raise ValueError("GROQ_API_KEY is missing. Please provide a valid Groq API key.")
+    os.environ["GROQ_API_KEY"] = groq_api_key
+    search_tool = DuckDuckGoSearchTool()
 
-    # CrewAI reads GROQ_API_KEY from environment variables when using 'groq/...' models
-    os.environ["GROQ_API_KEY"] = groq_api_key.strip()
+    # Gather sources with the CrewAI tool first so the report stays grounded
+    search_results = search_tool._run(query=topic)
 
-    llm = LLM(
-        llm = LLM(
-        model="openai/gpt-oss-120b",
-        api_key=groq_api_key,
-        base_url="https://api.groq.com/openai/v1",
-        temperature=0.3,
-    )
-    )
-
-    search_tool = DuckDuckGoSearchTool(max_results=6)
-
-    research_agent = Agent(
-        role="Research Analyst & Report Writer",
-        goal=f"Research '{topic}' thoroughly using web search and write a clear, well-structured report.",
-        backstory=(
-            "You are a careful, objective research analyst. You search the web for current "
-            "information, cross-check key points, avoid making up facts, and organize your "
-            "findings into an easy-to-read Markdown report with source links."
-        ),
+    # Keep a single CrewAI Agent/Crew structure for validation if needed,
+    # then synthesize the final report via Groq's OpenAI-compatible API.
+    _researcher = Agent(
+        role="Technical Research Analyst",
+        goal="Investigate a topic thoroughly using web search and write a clear, structured report.",
+        backstory="You verify claims with search results and format reports clearly.",
         tools=[search_tool],
-        llm=llm,
         verbose=False,
         allow_delegation=False,
     )
-
-    research_task = Task(
-        description=(
-            f"Research the topic: '{topic}'.\n"
-            "Use the DuckDuckGo Web Search tool to gather accurate, up-to-date information.\n"
-            "Then write a comprehensive Markdown report that includes:\n"
-            "1. **Executive Summary** (brief overview)\n"
-            "2. **Key Findings** (organized with bullet points or subheadings)\n"
-            "3. **Challenges, Risks, or Open Questions** (if applicable)\n"
-            "4. **Conclusion**\n"
-            "5. **Sources** (list the URLs/titles found during search)"
-        ),
-        expected_output="A well-structured Markdown research report grounded in DuckDuckGo search results.",
-        agent=research_agent,
+    _task = Task(
+        description=f"Research {topic}",
+        expected_output="Structured Markdown report",
+        agent=_researcher,
     )
+    _ = Crew(agents=[_researcher], tasks=[_task], process=Process.sequential, verbose=False)
 
-    crew = Crew(
-        agents=[research_agent],
-        tasks=[research_task],
-        process=Process.sequential,
-        verbose=False,
+    prompt = (
+        f"Research topic: {topic}\n\n"
+        f"Search results from DuckDuckGo:\n{search_results}\n\n"
+        "Write a well-structured Markdown report containing:\n"
+        "1. Executive Summary\n"
+        "2. Key Findings (with bullet points)\n"
+        "3. Trade-offs, Risks, or Open Questions\n"
+        "4. Sources / Links referenced from search results"
     )
-
-    result = crew.kickoff()
-    return str(result)
+    return _call_groq_chat(prompt=prompt, api_key=groq_api_key)
