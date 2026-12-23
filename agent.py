@@ -40,8 +40,12 @@ def run_research_report(topic: str, groq_api_key: str) -> str:
     os.environ["GROQ_API_KEY"] = groq_api_key.strip()
 
     llm = LLM(
-        model="groq/openai/gpt-oss-120b",
-        temperature=0.4,
+        llm = LLM(
+        model="openai/gpt-oss-120b",
+        api_key=groq_api_key,
+        base_url="https://api.groq.com/openai/v1",
+        temperature=0.3,
+    )
     )
 
     search_tool = DuckDuckGoSearchTool(max_results=6)
